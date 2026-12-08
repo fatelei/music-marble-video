@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Music Marble Run</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #111;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      max-width: 100vw;
+      max-height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+
+    // Logical design resolution: 1080 x 1920
+    const W = 1080;
+    const H = 1920;
+    const SCROLL_SPEED = 500; // world px per second
+    const BALL_R = 44;
+
+    let SONG = null;
+    let NODES = [];
+    let STICKERS = [];
+    let BG_NOTES = [];
+    let SCALE = 1;
+
+    // Seeded PRNG for deterministic rendering
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function() {
+        a |= 0; a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+      };
+    }
+
+    function degreeToNum(deg) {
+      const s = String(deg || '1');
+      let base = parseInt(s[0], 10) || 1;
+      if (s.includes('+')) base += 7;
+      if (s.includes('-')) base -= 7;
+      return base;
+    }
+
+    function hexToRgb(hex) {
+      const h = hex.replace('#', '');
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16)
+      ];
+    }
+
+    function lerpColor(hexA, hexB, t) {
+      const a = hexToRgb(hexA);
+      const b = hexToRgb(hexB);
+      const r = Math.round(a[0] + (b[0] - a[0]) * t);
+      const g = Math.round(a[1] + (b[1] - a[1]) * t);
+      const bl = Math.round(a[2] + (b[2] - a[2]) * t);
+      return `rgb(${r},${g},${bl})`;
+    }
+
+    function getSectionAtBeat(beat) {
+      const secs = SONG.sections || [];
+      for (let i = 0; i < secs.length; i++) {
+        if (beat >= secs[i].startBeat && beat < secs[i].endBeat) return { sec: secs[i], idx: i };
+      }
+      return { sec: secs[secs.length - 1] || { bgColor: '#F5EED8', padStyle: 'drum', stickers: ['note'] }, idx: secs.length - 1 };
+    }
+
+    function getBgColorAtBeat(beat) {
+      const secs = SONG.sections || [];
+      if (!secs.length) return '#F5EED8';
+      for (let i = 0; i < secs.length; i++) {
+        const s = secs[i];
+        if (beat >= s.startBeat && beat < s.endBeat) {
+          // Smooth 2-beat crossfade near endBeat
+          const next = secs[i + 1];
+          if (next && beat > s.endBeat - 2.0) {
+            const u = Math.max(0, Math.min(1, (beat - (s.endBeat - 2.0)) / 2.0));
+            return lerpColor(s.bgColor, next.bgColor, u);
+          }
+          return s.bgColor;
+        }
+      }
+      return secs[secs.length - 1].bgColor;
+    }
+
+    const DRUM_COLORS = ['#F6D45E', '#6EC5E9', '#B69EE8', '#F29C5E', '#7FD49E', '#F48FB1'];
+
+    window.initSong = function(songData, outWidth = 1080, outHeight = 1920) {
+      SONG = songData;
+      canvas.width = outWidth;
+      canvas.height = outHeight;
+      SCALE = outWidth / W;
+
+      const secPerBeat = 60 / (SONG.bpm || 82);
+      const offset = SONG.audioOffsetSec || 0;
+      const rand = mulberry32(20261208);
+
+      // Build note nodes
+      const rawNotes = SONG.notes || [];
+      NODES = [];
+      let prevX = W * 0.5;
+      let dir = 1;
+
+      for (let i = 0; i < rawNotes.length; i++) {
+        const [beat, deg, dur, special] = rawNotes[i];
+        const t = offset + beat * secPerBeat;
+        const y = t * SCROLL_SPEED;
+        const { sec } = getSectionAtBeat(beat);
+        const degNum = degreeToNum(deg);
+
+        // Compute lively zig-zag X position within [230, 850]
+        let targetX;
+        if (i === 0) {
+          targetX = 540;
+        } else {
+          const prevBeat = rawNotes[i - 1][0];
+          const dtBeats = beat - prevBeat;
+          const step = Math.min(260, Math.max(85, dtBeats * 220)) * (0.75 + rand() * 0.5);
+          if (prevX < 300) dir = 1;
+          else if (prevX > 780) dir = -1;
+          else if (rand() < 0.35) dir = -dir;
+          // Nudge slightly with pitch
+          const pitchBias = ((degNum % 7) - 3) * 18;
+          targetX = prevX + dir * step + pitchBias;
+          targetX = Math.max(220, Math.min(860, targetX));
+        }
+
+        NODES.push({
+          idx: i,
+          beat,
+          t,
+          durSec: (dur || 0.5) * secPerBeat,
+          deg,
+          x: targetX,
+          y,
+          special: special || null,
+          padStyle: sec.padStyle || 'drum',
+          color: DRUM_COLORS[i % DRUM_COLORS.length],
+          tilt: (rand() - 0.5) * 0.28,
+          seed: rand()
+        });
+        prevX = targetX;
+      }
+
+      // Compute bounce-aligned pad tilts
+      for (let i = 0; i < NODES.length; i++) {
+        const cur = NODES[i];
+        const nxt = NODES[i + 1];
+        if (nxt) {
+          const dx = nxt.x - cur.x;
+          cur.tilt = Math.max(-0.24, Math.min(0.24, dx * 0.00045));
+        }
+      }
+
+      // Generate edge stickers along the full vertical world
+      const maxY = (NODES.length ? NODES[NODES.length - 1].y : 10000) + 2500;
+      STICKERS = [];
+      let side = 0;
+      for (let sy = 180; sy < maxY; sy += 290 + rand() * 140) {
+        const beatApprox = (sy / SCROLL_SPEED - offset) / secPerBeat;
+        const { sec } = getSectionAtBeat(Math.max(0, beatApprox));
+        const pool = sec.stickers || ['note', 'guitar', 'star'];
+        const kind = pool[Math.floor(rand() * pool.length)];
+        const isLeft = side % 2 === 0;
+        const sx = isLeft ? (70 + rand() * 55) : (W - 70 - rand() * 55);
+        STICKERS.push({
+          x: sx,
+          y: sy,
+          kind,
+          rot: (rand() - 0.5) * 0.45,
+          scale: 0.85 + rand() * 0.3
+        });
+        side++;
+      }
+
+      // Subtle background floating music notes & dots
+      BG_NOTES = [];
+      for (let by = 0; by < maxY; by += 110) {
+        BG_NOTES.push({
+          x: 100 + rand() * (W - 200),
+          y: by + rand() * 90,
+          glyph: rand() < 0.4 ? '♪' : (rand() < 0.7 ? '♫' : '✦'),
+          size: 16 + rand() * 14,
+          rot: (rand() - 0.5) * 0.6,
+          alpha: 0.08 + rand() * 0.08
+        });
+      }
+    };
+
+    // Cubic Bezier helper for rainbow / track slides
+    function cubicPoint(p0, p1, p2, p3, u) {
+      const m = 1 - u;
+      const x = m*m*m*p0.x + 3*m*m*u*p1.x + 3*m*u*u*p2.x + u*u*u*p3.x;
+      const y = m*m*m*p0.y + 3*m*m*u*p1.y + 3*m*u*u*p2.y + u*u*u*p3.y;
+      return { x, y };
+    }
+
+    function getSlideControlPoints(n0, n1) {
+      const dy = n1.y - n0.y;
+      return [
+        { x: n0.x, y: n0.y },
+        { x: n0.x + (n1.x - n0.x) * 0.25, y: n0.y + dy * 0.55 },
+        { x: n1.x - (n1.x - n0.x) * 0.25, y: n1.y - dy * 0.15 },
+        { x: n1.x, y: n1.y }
+      ];
+    }
+
+    function getBallState(t) {
+      if (!NODES.length) return { x: W / 2, y: t * SCROLL_SPEED, vx: 0, vy: SCROLL_SPEED, heightAbove: 0 };
+
+      // Before first note: drop in from above
+      const first = NODES[0];
+      if (t <= first.t) {
+        const dt = first.t - t;
+        const dropY = first.y - 360 * dt - 420 * dt * dt;
+        return { x: first.x - dt * 60, y: dropY, vx: 60, vy: 400, heightAbove: Math.max(0, first.y - dropY) };
+      }
+
+      // Find active segment [i, i+1]
+      let lo = 0, hi = NODES.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (NODES[mid].t <= t) lo = mid;
+        else hi = mid - 1;
+      }
+      const n0 = NODES[lo];
+      const n1 = NODES[lo + 1];
+
+      if (!n1) {
+        const dt = t - n0.t;
+        return {
+          x: n0.x + dt * 80,
+          y: n0.y + dt * SCROLL_SPEED + 200 * dt * dt,
+          vx: 80,
+          vy: SCROLL_SPEED + 400 * dt,
+          heightAbove: 60
+        };
+      }
+
+      const dt = Math.max(0.001, n1.t - n0.t);
+      const u = Math.max(0, Math.min(1, (t - n0.t) / dt));
+
+      if (n0.special === 'rainbow' || n0.special === 'track') {
+        const [p0, p1, p2, p3] = getSlideControlPoints(n0, n1);
+        const pt = cubicPoint(p0, p1, p2, p3, u);
+        const ptNext = cubicPoint(p0, p1, p2, p3, Math.min(1, u + 0.01));
+        return {
+          x: pt.x,
+          y: pt.y - BALL_R * 0.75,
+          vx: (ptNext.x - pt.x) / (dt * 0.01),
+          vy: (ptNext.y - pt.y) / (dt * 0.01),
+          heightAbove: 8
+        };
+      }
+
+      // Exact parabolic bounce
+      const arcH = Math.max(38, Math.min(230, dt * 290));
+      const x = n0.x + (n1.x - n0.x) * u;
+      const baseY = n0.y + (n1.y - n0.y) * u;
+      const bounceOffset = 4 * arcH * u * (1 - u);
+      const y = baseY - bounceOffset - BALL_R * 0.72;
+      const vx = (n1.x - n0.x) / dt;
+      return { x, y, vx, vy: (n1.y - n0.y) / dt, heightAbove: bounceOffset };
+    }
+
+    // --- DRAWING HELPERS ---
+
+    function drawRainbowSlide(n0, n1, camY) {
+      const [p0, p1, p2, p3] = getSlideControlPoints(n0, n1);
+      const stripes = ['#FF7A7A', '#FFB35C', '#FFE46B', '#7CE09B', '#6EC5F5'];
+      ctx.save();
+      ctx.lineCap = 'round';
+
+      // Drop shadow
+      ctx.beginPath();
+      ctx.moveTo(p0.x + 26, p0.y - camY + 38);
+      ctx.bezierCurveTo(p1.x + 26, p1.y - camY + 38, p2.x + 26, p2.y - camY + 38, p3.x + 26, p3.y - camY + 38);
+      ctx.strokeStyle = 'rgba(0,0,0,0.09)';
+      ctx.lineWidth = 46;
+      ctx.stroke();
+
+      // Stripes
+      for (let s = 0; s < stripes.length; s++) {
+        const off = (s - 2) * 8;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y - camY + off);
+        ctx.bezierCurveTo(p1.x, p1.y - camY + off, p2.x, p2.y - camY + off, p3.x, p3.y - camY + off);
+        ctx.strokeStyle = stripes[s];
+        ctx.lineWidth = 9.5;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawCoasterTrack(n0, n1, camY) {
+      const [p0, p1, p2, p3] = getSlideControlPoints(n0, n1);
+      ctx.save();
+      ctx.lineCap = 'round';
+
+      // Shadow
+      ctx.beginPath();
+      ctx.moveTo(p0.x + 22, p0.y - camY + 34);
+      ctx.bezierCurveTo(p1.x + 22, p1.y - camY + 34, p2.x + 22, p2.y - camY + 34, p3.x + 22, p3.y - camY + 34);
+      ctx.strokeStyle = 'rgba(0,0,0,0.09)';
+      ctx.lineWidth = 22;
+      ctx.stroke();
+
+      // Cross-ties
+      const steps = 16;
+      ctx.strokeStyle = '#7A7D85';
+      ctx.lineWidth = 4;
+      for (let k = 1; k < steps; k++) {
+        const u = k / steps;
+        const pt = cubicPoint(p0, p1, p2, p3, u);
+        const pt2 = cubicPoint(p0, p1, p2, p3, Math.min(1, u + 0.02));
+        const ang = Math.atan2(pt2.y - pt.y, pt2.x - pt.x) + Math.PI / 2;
+        const len = 18;
+        ctx.beginPath();
+        ctx.moveTo(pt.x - Math.cos(ang) * len, pt.y - camY - Math.sin(ang) * len);
+        ctx.lineTo(pt.x + Math.cos(ang) * len, pt.y - camY + Math.sin(ang) * len);
+        ctx.stroke();
+      }
+
+      // Main rail
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y - camY);
+      ctx.bezierCurveTo(p1.x, p1.y - camY, p2.x, p2.y - camY, p3.x, p3.y - camY);
+      ctx.strokeStyle = '#585C66';
+      ctx.lineWidth = 8;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawPad(node, camY, t) {
+      const sy = node.y - camY;
+      if (sy < -180 || sy > H + 180) return;
+
+      const age = t - node.t;
+      let scaleX = 1, scaleY = 1, offsetY = 0;
+      if (age >= 0 && age < 0.45) {
+        const damp = Math.exp(-age * 9) * Math.sin(age * 34);
+        scaleX = 1 + damp * 0.22;
+        scaleY = 1 - damp * 0.22;
+        offsetY = Math.max(0, Math.exp(-age * 14) * 14);
+      }
+
+      // Impact ripple & sparkle burst
+      if (age >= 0 && age < 0.55) {
+        const prog = age / 0.55;
+        ctx.save();
+        ctx.translate(node.x, sy);
+        ctx.beginPath();
+        ctx.arc(0, 0, 32 + prog * 88, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255,255,255,${(1 - prog) * 0.75})`;
+        ctx.lineWidth = 6 * (1 - prog);
+        ctx.stroke();
+
+        // Sparkle particles
+        for (let p = 0; p < 6; p++) {
+          const ang = (p / 6) * Math.PI * 2 + node.seed * 3;
+          const dist = 26 + prog * 78;
+          const px = Math.cos(ang) * dist;
+          const py = Math.sin(ang) * dist - prog * 18;
+          ctx.fillStyle = `rgba(255,235,140,${(1 - prog) * 0.9})`;
+          ctx.beginPath();
+          ctx.arc(px, py, 6 * (1 - prog), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(node.x, sy + offsetY);
+      ctx.rotate(node.tilt);
+      ctx.scale(scaleX, scaleY);
+
+      const style = node.padStyle;
+      if (style === 'drum') {
+        // Shadow
+        ctx.fillStyle = 'rgba(0,0,0,0.11)';
+        ctx.beginPath();
+        ctx.ellipse(24, 34, 62, 24, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Drum cylinder body
+        ctx.fillStyle = node.color;
+        ctx.strokeStyle = '#2A2A2A';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(0, 14, 58, 22, 0, 0, Math.PI);
+        ctx.lineTo(-58, -6);
+        ctx.ellipse(0, -6, 58, 22, 0, Math.PI, 0, true);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Drum top white head
+        ctx.fillStyle = '#FFFDF7';
+        ctx.beginPath();
+        ctx.ellipse(0, -6, 58, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (style === 'sunflower') {
+        // Shadow
+        ctx.fillStyle = 'rgba(0,0,0,0.10)';
+        ctx.beginPath();
+        ctx.arc(22, 34, 46, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Stem
+        ctx.strokeStyle = '#6AB04C';
+        ctx.lineWidth = 9;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0, 18);
+        ctx.quadraticCurveTo(8, 44, -2, 62);
+        ctx.stroke();
+
+        // Petals
+        const petals = 8;
+        ctx.fillStyle = '#FFD93D';
+        ctx.strokeStyle = '#D49A1A';
+        ctx.lineWidth = 2.5;
+        for (let p = 0; p < petals; p++) {
+          const a = (p / petals) * Math.PI * 2;
+          ctx.save();
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.ellipse(0, -30, 14, 22, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        // Center
+        ctx.fillStyle = '#B86B2B';
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (style === 'leaf') {
+        // Shadow
+        ctx.fillStyle = 'rgba(0,0,0,0.10)';
+        ctx.beginPath();
+        ctx.ellipse(22, 30, 56, 20, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Leaf pad
+        ctx.fillStyle = '#8CD17D';
+        ctx.strokeStyle = '#2F5D34';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 56, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Leaf vein
+        ctx.strokeStyle = '#E4F7D7';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-36, 0);
+        ctx.lineTo(36, 0);
+        ctx.stroke();
+      } else if (style === 'firefly') {
+        // Soft glow
+        const grad = ctx.createRadialGradient(0, 0, 8, 0, 0, 62);
+        grad.addColorStop(0, 'rgba(255, 244, 150, 0.95)');
+        grad.addColorStop(0.5, 'rgba(255, 225, 110, 0.35)');
+        grad.addColorStop(1, 'rgba(255, 225, 110, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 62, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Wings
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.strokeStyle = '#60708A';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.ellipse(-28, -10, 22, 11, -0.35, 0, Math.PI * 2);
+        ctx.ellipse(28, -10, 22, 11, 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Glowing orb body
+        ctx.fillStyle = '#FFE97D';
+        ctx.strokeStyle = '#4A4E5A';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 24, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        // 'plane' / colorful block pad
+        ctx.fillStyle = 'rgba(0,0,0,0.10)';
+        ctx.fillRect(-52 + 22, -14 + 32, 104, 28);
+
+        ctx.fillStyle = node.color;
+        ctx.strokeStyle = '#2A2A2A';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.roundRect(-56, -16, 112, 32, 10);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(-48, -10, 96, 8);
+      }
+
+      ctx.restore();
+    }
+
+    function drawMarble(ball, camY, t) {
+      const sx = ball.x;
+      const sy = ball.y - camY;
+      const shadowDist = 26 + Math.min(48, ball.heightAbove * 0.25);
+
+      // Angled drop shadow
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,0.13)';
+      ctx.beginPath();
+      ctx.ellipse(sx + shadowDist * 0.85, sy + shadowDist * 1.15, BALL_R * 0.92, BALL_R * 0.72, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Glass marble body
+      ctx.save();
+      ctx.translate(sx, sy);
+
+      // Clip to circle
+      ctx.beginPath();
+      ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
+      ctx.clip();
+
+      // Base cobalt/royal blue gradient
+      const bg = ctx.createRadialGradient(-14, -16, 6, 0, 0, BALL_R);
+      bg.addColorStop(0, '#59A5FF');
+      bg.addColorStop(0.55, '#2563EB');
+      bg.addColorStop(1, '#1E3A8A');
+      ctx.fillStyle = bg;
+      ctx.fillRect(-BALL_R, -BALL_R, BALL_R * 2, BALL_R * 2);
+
+      // Rotating white-cyan glass swirls
+      const spin = t * 4.2;
+      ctx.save();
+      ctx.rotate(spin);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.lineWidth = 10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-BALL_R, -12);
+      ctx.bezierCurveTo(-10, -28, 18, 22, BALL_R, 10);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(180, 230, 255, 0.65)';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(-BALL_R, 18);
+      ctx.bezierCurveTo(-12, 6, 10, -26, BALL_R, -16);
+      ctx.stroke();
+      ctx.restore();
+
+      // Glossy specular highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.beginPath();
+      ctx.ellipse(-15, -17, 13, 8, -0.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath();
+      ctx.arc(-19, -20, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+
+      // Crisp subtle rim
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, BALL_R - 1, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawSticker(st, camY) {
+      const sy = st.y - camY * 0.85;
+      if (sy < -160 || sy > H + 160) return;
+
+      ctx.save();
+      ctx.translate(st.x, sy);
+      ctx.rotate(st.rot);
+      ctx.scale(st.scale, st.scale);
+
+      // Die-cut white sticker backing + soft shadow
+      ctx.shadowColor = 'rgba(0,0,0,0.16)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetX = 6;
+      ctx.shadowOffsetY = 8;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(0, 0, 56, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Reset shadow for crisp icon inside
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = '#2B2A29';
+      ctx.lineWidth = 3.5;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      const k = st.kind;
+      if (k === 'guitar') {
+        ctx.fillStyle = '#E6A15C';
+        ctx.beginPath();
+        ctx.arc(0, 14, 24, 0, Math.PI * 2);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#7C4A22';
+        ctx.fillRect(-5, -34, 10, 34);
+        ctx.strokeRect(-5, -34, 10, 34);
+        ctx.fillStyle = '#3B2314';
+        ctx.beginPath(); ctx.arc(0, 14, 8, 0, Math.PI * 2); ctx.fill();
+      } else if (k === 'cassette') {
+        ctx.fillStyle = '#F28B50';
+        ctx.beginPath(); ctx.roundRect(-34, -22, 68, 44, 6); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#FFF7E8';
+        ctx.fillRect(-24, -12, 48, 20);
+        ctx.fillStyle = '#2B2A29';
+        ctx.beginPath(); ctx.arc(-11, -2, 5, 0, Math.PI * 2); ctx.arc(11, -2, 5, 0, Math.PI * 2); ctx.fill();
+      } else if (k === 'headphones') {
+        ctx.beginPath(); ctx.arc(0, 4, 28, Math.PI, 0); ctx.lineWidth = 7; ctx.stroke();
+        ctx.lineWidth = 3.5;
+        ctx.fillStyle = '#7FD49E';
+        ctx.beginPath(); ctx.roundRect(-34, 0, 14, 26, 6); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.roundRect(20, 0, 14, 26, 6); ctx.fill(); ctx.stroke();
+      } else if (k === 'coffee') {
+        ctx.fillStyle = '#FFF7E8';
+        ctx.beginPath(); ctx.roundRect(-24, -10, 42, 34, 8); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.arc(18, 6, 10, -Math.PI/2, Math.PI/2); ctx.stroke();
+        ctx.fillStyle = '#A46434';
+        ctx.fillRect(-20, -4, 34, 8);
+      } else if (k === 'vinyl') {
+        ctx.fillStyle = '#2D2D32';
+        ctx.beginPath(); ctx.arc(0, 0, 34, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#F48FB1';
+        ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath(); ctx.arc(0, 0, 4, 0, Math.PI * 2); ctx.fill();
+      } else if (k === 'rice') {
+        ctx.strokeStyle = '#D9A438';
+        ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(-12, 30); ctx.quadraticCurveTo(0, 0, 16, -26); ctx.stroke();
+        ctx.fillStyle = '#F6C84C';
+        for (let g = 0; g < 5; g++) {
+          ctx.beginPath(); ctx.ellipse(-4 + g * 5, 14 - g * 9, 6, 11, 0.5, 0, Math.PI * 2); ctx.fill();
+        }
+      } else if (k === 'sunflower') {
+        ctx.fillStyle = '#FFD93D';
+        for (let p = 0; p < 8; p++) {
+          ctx.save(); ctx.rotate((p / 8) * Math.PI * 2);
+          ctx.beginPath(); ctx.ellipse(0, -20, 8, 14, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = '#8C5226';
+        ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
+      } else if (k === 'house') {
+        ctx.fillStyle = '#F4845F';
+        ctx.beginPath(); ctx.moveTo(-30, -2); ctx.lineTo(0, -30); ctx.lineTo(30, -2); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#FFF5D6';
+        ctx.fillRect(-22, -2, 44, 30); ctx.strokeRect(-22, -2, 44, 30);
+        ctx.fillStyle = '#8D5B4C';
+        ctx.fillRect(-7, 10, 14, 18);
+      } else if (k === 'plane') {
+        ctx.fillStyle = '#6EC5F5';
+        ctx.beginPath(); ctx.moveTo(-30, 8); ctx.lineTo(32, -16); ctx.lineTo(6, 26); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-8, 14); ctx.lineTo(32, -16); ctx.stroke();
+      } else if (k === 'rainbow') {
+        const cols = ['#FF7A7A', '#FFD93D', '#7FD49E', '#6EC5F5'];
+        cols.forEach((c, idx) => {
+          ctx.strokeStyle = c; ctx.lineWidth = 6;
+          ctx.beginPath(); ctx.arc(0, 16, 32 - idx * 6, Math.PI, 0); ctx.stroke();
+        });
+      } else if (k === 'firefly' || k === 'star') {
+        ctx.fillStyle = '#FFE066';
+        ctx.beginPath();
+        for (let p = 0; p < 10; p++) {
+          const r = p % 2 === 0 ? 28 : 13;
+          const a = (p / 10) * Math.PI * 2 - Math.PI / 2;
+          if (p === 0) ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r);
+          else ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r);
+        }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      } else {
+        // Default music note
+        ctx.fillStyle = '#F46A7E';
+        ctx.beginPath(); ctx.ellipse(-10, 16, 12, 9, -0.3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, 14); ctx.lineTo(0, -24); ctx.lineTo(22, -16); ctx.lineTo(22, -6); ctx.lineTo(0, -14); ctx.fill(); ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawLyrics(beat) {
+      const lyrics = SONG.lyrics || [];
+      let active = null;
+      for (let i = 0; i < lyrics.length; i++) {
+        if (beat >= lyrics[i].startBeat && beat <= lyrics[i].endBeat) {
+          active = lyrics[i];
+          break;
+        }
+      }
+      if (!active) return;
+
+      const fadeIn = Math.min(1, (beat - active.startBeat) / 0.4);
+      const fadeOut = Math.min(1, (active.endBeat - beat) / 0.4);
+      const alpha = Math.max(0, Math.min(1, Math.min(fadeIn, fadeOut)));
+      const slideY = (1 - fadeIn) * 18;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = '600 56px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      // Wrap if longer than 13 chars
+      const text = active.text;
+      let lines = [text];
+      if (text.length > 13) {
+        const splitIdx = text.includes(' ') ? text.indexOf(' ') : Math.ceil(text.length / 2);
+        lines = [text.slice(0, splitIdx).trim(), text.slice(splitIdx).trim()];
+      }
+
+      const baseY = 260 + slideY;
+      lines.forEach((line, idx) => {
+        const ly = baseY + idx * 76;
+        ctx.lineWidth = 10;
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.strokeText(line, W / 2, ly);
+        ctx.fillStyle = '#2B2A29';
+        ctx.fillText(line, W / 2, ly);
+      });
+      ctx.restore();
+    }
+
+    window.renderFrame = function(t) {
+      if (!SONG) return;
+      const secPerBeat = 60 / (SONG.bpm || 82);
+      const beat = (t - (SONG.audioOffsetSec || 0)) / secPerBeat;
+
+      const ball = getBallState(t);
+      // Smooth camera keeps marble around 48% of screen height
+      const camY = ball.y - H * 0.48;
+
+      ctx.save();
+      ctx.scale(SCALE, SCALE);
+
+      // 1. Background color
+      ctx.fillStyle = getBgColorAtBeat(Math.max(0, beat));
+      ctx.fillRect(0, 0, W, H);
+
+      // 2. Subtle floating background glyphs
+      ctx.save();
+      ctx.fillStyle = '#5B5347';
+      for (let i = 0; i < BG_NOTES.length; i++) {
+        const bn = BG_NOTES[i];
+        const sy = bn.y - camY * 0.65;
+        if (sy < -50 || sy > H + 50) continue;
+        ctx.globalAlpha = bn.alpha;
+        ctx.font = `${bn.size}px sans-serif`;
+        ctx.fillText(bn.glyph, bn.x, sy);
+      }
+      ctx.restore();
+
+      // 3. Rainbow slides & coaster tracks
+      for (let i = 0; i < NODES.length - 1; i++) {
+        const n0 = NODES[i];
+        const n1 = NODES[i + 1];
+        if (!n0.special) continue;
+        if (n1.y - camY < -200 || n0.y - camY > H + 200) continue;
+        if (n0.special === 'rainbow') drawRainbowSlide(n0, n1, camY);
+        else if (n0.special === 'track') drawCoasterTrack(n0, n1, camY);
+      }
+
+      // 4. Bouncy pads
+      for (let i = 0; i < NODES.length; i++) {
+        drawPad(NODES[i], camY, t);
+      }
+
+      // 5. The Marble!
+      drawMarble(ball, camY, t);
+
+      // 6. Edge die-cut stickers
+      for (let i = 0; i < STICKERS.length; i++) {
+        drawSticker(STICKERS[i], camY);
+      }
+
+      // 7. Lyrics overlay
+      drawLyrics(beat);
+
+      ctx.restore();
+    };
+  </script>
+</body>
+</html>
